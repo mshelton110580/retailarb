@@ -1,14 +1,14 @@
 import { prisma } from "@/lib/db";
 import { decrypt, encrypt } from "@/lib/crypto";
 import { refreshToken } from "./oauth";
+import { tokenNeedsRefresh } from "./token-expiry";
 
 export async function getValidAccessToken(accountId: string) {
   const account = await prisma.ebay_accounts.findUnique({ where: { id: accountId } });
   if (!account) {
     throw new Error("Account not found");
   }
-  const now = new Date();
-  if (account.token_expiry > now) {
+  if (!tokenNeedsRefresh(account.token_expiry)) {
     return { token: decrypt(account.token_encrypted), account };
   }
   const refresh = decrypt(account.refresh_token_encrypted);
