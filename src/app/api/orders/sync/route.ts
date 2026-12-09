@@ -5,6 +5,7 @@ import { getValidAccessToken } from "@/lib/ebay/token";
 import { getOrders } from "@/lib/ebay/trading";
 import { deriveShippingStatus } from "@/lib/shipping";
 import { queues } from "@/lib/queue";
+import { UNPAID_STATUS, findRekeyCandidates, lineItemKey, planOrderRekey, rekeyOrder } from "@/lib/order-rekey";
 import { z } from "zod";
 
 const schema = z.object({
@@ -12,7 +13,13 @@ const schema = z.object({
   orderId: z.string().optional()
 });
 
-export async function syncOrders(ebayAccountId?: string): Promise<{ synced: number }> {
+type SyncDeps = { getOrders: typeof getOrders; getValidAccessToken: typeof getValidAccessToken };
+
+// `deps` exists so tests can feed the sync a scripted eBay response.
+export async function syncOrders(
+  ebayAccountId?: string,
+  deps: SyncDeps = { getOrders, getValidAccessToken }
+): Promise<{ synced: number }> {
   const accounts = ebayAccountId
     ? await prisma.ebay_accounts.findMany({ where: { id: ebayAccountId }, select: { id: true } })
     : await prisma.ebay_accounts.findMany({ select: { id: true } });
@@ -28,13 +35,13 @@ export async function syncOrders(ebayAccountId?: string): Promise<{ synced: numb
   let totalOrders = 0;
 
   for (const account of accounts) {
-    const { token } = await getValidAccessToken(account.id);
+    const { token } = await deps.getValidAccessToken(account.id);
 
     for (const window of windows) {
       console.log(`[Order Sync] Fetching orders from ${window.from.toISOString()} to ${window.to.toISOString()}`);
 
       try {
-        const result = await getOrders(token, window.from.toISOString(), window.to.toISOString());
+        const result = await deps.getOrders(token, window.from.toISOString(), window.to.toISOString());
         console.log(`[Order Sync] Window returned ${result.orders.length} orders`);
 
         for (const order of result.orders) {
@@ -78,9 +85,56 @@ export async function syncOrders(ebayAccountId?: string): Promise<{ synced: numb
           const taxNum = parseFloat(parseFloat(order.taxAmount).toFixed(2));
           const originalTotal = parseFloat((subtotalNum + shippingNum + taxNum).toFixed(2));
 
+          // eBay re-issues an unpaid purchase under a new OrderID once it is paid
+          // (see src/lib/order-rekey.ts). If this id is new to us but the same
+          // line item is already stored on an unpaid row, rename that row.
+          const incomingOrderId = String(order.orderId);
+          let prior = await prisma.orders.findUnique({
+            where: { order_id: incomingOrderId },
+            select: { order_status: true }
+          });
+          if (!prior) {
+            const lineItemIds = order.transactions
+              .map(tx => lineItemKey(tx))
+              .filter((k): k is string => k !== null);
+            const plan = planOrderRekey({
+              incomingOrderId,
+              incomingStatus: order.orderStatus,
+              incomingExists: false,
+              incomingLineItemIds: lineItemIds,
+              candidates: await findRekeyCandidates(prisma, account.id, incomingOrderId, lineItemIds)
+            });
+            if (plan.action === "skip_stale") {
+              console.log(`[Order Sync] ${incomingOrderId} is a stale pre-payment id of ${plan.paidOrderId} — skipped`);
+              continue;
+            }
+            if (plan.action === "rekey") {
+              try {
+                await rekeyOrder(prisma, plan.from, incomingOrderId, plan.supersede);
+                prior = { order_status: UNPAID_STATUS };
+                console.log(`[Order Sync] Re-keyed order ${plan.from} -> ${incomingOrderId}${plan.supersede.length ? ` (superseded ${plan.supersede.join(", ")})` : ""}`);
+              } catch (err: any) {
+                console.error(`[Order Sync] Re-key ${plan.from} -> ${incomingOrderId} failed, inserting as new order:`, err.message);
+              }
+            } else if (plan.reason === "ambiguous") {
+              console.warn(`[Order Sync] ${incomingOrderId} shares a line item with another stored order but could not be matched safely — inserting as new order`);
+            }
+          }
+          // Until an order is paid, its dates and checkout amounts are provisional
+          // (shipping is often 0 before checkout), so they stay mutable while the
+          // stored row is unpaid and are captured for good on the first paid sync.
+          const wasUnpaid = prior?.order_status === UNPAID_STATUS;
+
           await prisma.orders.upsert({
             where: { order_id: String(order.orderId) },
             update: {
+              ...(wasUnpaid ? {
+                purchase_date: new Date(order.createdTime),
+                subtotal: subtotalNum,
+                shipping_cost: shippingNum,
+                tax_amount: taxNum,
+                original_total: originalTotal,
+              } : {}),
               // Mutable: status and current total (may reflect refunds) and address
               order_status: order.orderStatus,
               totals: { total: order.total },

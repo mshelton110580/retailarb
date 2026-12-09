@@ -16,6 +16,7 @@ import {
   type EbayCaseSummary,
 } from "@/lib/ebay/post-order";
 import { updateInventoryStatesFromReturns } from "@/lib/inventory-transitions";
+import { UNPAID_STATUS } from "@/lib/order-rekey";
 
 /**
  * POST /api/sync/returns
@@ -205,27 +206,59 @@ export async function POST(req: Request) {
 // HELPERS: Try to resolve order_id and item_id to existing DB records
 // ============================================================
 
-/** Try to find a matching order_id in our database */
-async function resolveOrderId(itemId: string | null, rawOrderId: string | null): Promise<string | null> {
+/**
+ * Try to find a matching order_id in our database.
+ * Never resolves to a superseded (tombstoned) order, and prefers the paid order
+ * over an unpaid pre-payment row for the same item.
+ */
+export async function resolveOrderId(itemId: string | null, rawOrderId: string | null): Promise<string | null> {
   // First try the orderId from the API directly
   if (rawOrderId) {
     const order = await prisma.orders.findUnique({
       where: { order_id: rawOrderId },
-      select: { order_id: true },
+      select: { order_id: true, superseded_by_order_id: true },
     });
-    if (order) return order.order_id;
+    if (order && !order.superseded_by_order_id) return order.order_id;
+    if (order?.superseded_by_order_id) {
+      const twin = await prisma.orders.findUnique({
+        where: { order_id: order.superseded_by_order_id },
+        select: { order_id: true },
+      });
+      if (twin) return twin.order_id;
+    }
+
+    // eBay may quote the pre-payment id ("<itemId>-<transactionId>"), which is
+    // the line-item id of the order we now hold under its paid id.
+    const byLineItem = await prisma.order_items.findMany({
+      where: { order_line_item_id: rawOrderId, order: { superseded_by_order_id: null } },
+      select: { order_id: true, order: { select: { order_status: true, purchase_date: true } } },
+    });
+    const best = pickBestOrder(byLineItem);
+    if (best) return best;
   }
 
   // Try to find by item_id in order_items
   if (itemId) {
-    const orderItem = await prisma.order_items.findFirst({
-      where: { item_id: itemId },
-      select: { order_id: true },
+    const byItem = await prisma.order_items.findMany({
+      where: { item_id: itemId, order: { superseded_by_order_id: null } },
+      select: { order_id: true, order: { select: { order_status: true, purchase_date: true } } },
     });
-    if (orderItem) return orderItem.order_id;
+    const best = pickBestOrder(byItem);
+    if (best) return best;
   }
 
   return null;
+}
+
+/** Deterministic choice among candidate orders: paid before unpaid, then newest, then id. */
+function pickBestOrder(rows: Array<{ order_id: string; order: { order_status: string; purchase_date: Date } }>): string | null {
+  if (rows.length === 0) return null;
+  const sorted = [...rows].sort((a, b) =>
+    Number(a.order.order_status === UNPAID_STATUS) - Number(b.order.order_status === UNPAID_STATUS) ||
+    b.order.purchase_date.getTime() - a.order.purchase_date.getTime() ||
+    a.order_id.localeCompare(b.order_id)
+  );
+  return sorted[0].order_id;
 }
 
 /** Check if item_id exists as a listing (for the optional FK) */

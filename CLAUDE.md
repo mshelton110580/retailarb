@@ -277,6 +277,8 @@ Hidden ADMIN-only page. File inspection, clear/reimport returns/INR, clear recei
 - delivered, canceled, shipped, late, not_delivered, not_received, pre_shipment, pending
 - Thresholds: 7 days expected transit, 3 days tracked overdue, 14 days untracked overdue
 
+- **Order identity / pre-payment ids**: eBay returns an unpaid purchase (auction win, accepted offer) as `Active` under a pre-payment OrderID (`<itemId>-<transactionId>`, sometimes then `NN-NN-NNNNNNNN`) and re-issues it under a new OrderID once paid. The stable key is the line item (`order_items.order_line_item_id`). The order sync renames the existing unpaid row to the new id (`src/lib/order-rekey.ts`; child rows follow via `ON UPDATE CASCADE`, renames logged to `audit_log` as `order_rekeyed`) instead of inserting a second row. While a stored order is `Active`, its purchase date and checkout amounts stay mutable; they freeze on the first paid sync. Older duplicate rows are tombstoned with `orders.superseded_by_order_id` (`scripts/supersede-legacy-orders.ts`) and hidden from order-facing pages.
+
 ### Enums
 - **UserRole**: ADMIN, RECEIVER, VIEWER
 - **TargetStatus**: TARGETED, SNIPE_SCHEDULED, BID_ATTEMPTED, WON, LOST_OUTBID, ENDED_NO_WIN, PURCHASED, CANCELED, EXPIRED
