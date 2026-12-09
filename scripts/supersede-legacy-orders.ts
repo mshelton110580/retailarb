@@ -90,7 +90,8 @@ async function main() {
       marked++;
     }
 
-    if (apply) {
+    const nothingToDo = o.superseded_by_order_id === twin && strandedReturns.length + strandedInr.length === 0;
+    if (apply && !nothingToDo) {
       await prisma.$transaction([
         prisma.orders.update({ where: { order_id: o.order_id }, data: { superseded_by_order_id: twin } }),
         prisma.returns.updateMany({ where: { order_id: o.order_id }, data: { order_id: twin } }),
